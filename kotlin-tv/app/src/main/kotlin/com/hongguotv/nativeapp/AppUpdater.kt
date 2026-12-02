@@ -48,13 +48,13 @@ class AppUpdater(
     private var available: AppUpdate? = null
     private var ready = false
     private var permissionRequested = false
+    private var permissionInstallSession = false
+    private var permissionLegacyFile = false
+    private var exportPending = false
+    private var optionsDialog: AlertDialog? = null
     private var dialog: AlertDialog? = null
-    private var prompt: AlertDialog? = null
-    private var promptedCode = 0L
-    private var installAfterDownload = false
-    private var sessionChecked = false
     val showing
-        get() = dialog?.isShowing == true || prompt?.isShowing == true
+        get() = dialog?.isShowing == true || optionsDialog?.isShowing == true
 
     private var statusView: TextView? = null
     private var anchor: View? = null
@@ -80,26 +80,13 @@ class AppUpdater(
         object : Runnable {
             override fun run() {
                 if (!active) return
-                if (idle() && dialog == null && prompt == null && !busy && auto) {
+                if (idle() && dialog == null && !busy && auto) {
                     val now = System.currentTimeMillis()
                     val last = preferences.getLong("last_attempt", 0)
                     val update = available
                     when {
-                        update != null -> {
-                            offer(update)
-                            when {
-                                ready && installAfterDownload -> {
-                                    installAfterDownload = false
-                                    install()
-                                }
-                                !ready && now >= retryAfter -> download()
-                            }
-                        }
-                        // 每次打开软件至少检查一次，之后按六小时间隔复查。
-                        !ready && (!sessionChecked || now < last || now - last >= 6 * 60 * 60 * 1000L) -> {
-                            sessionChecked = true
-                            check()
-                        }
+                        update != null && !ready && now >= retryAfter -> download()
+                        !ready && (now < last || now - last >= 6 * 60 * 60 * 1000L) -> check()
                     }
                 }
                 main.postDelayed(this, 15000)
@@ -115,10 +102,16 @@ class AppUpdater(
             sessionState.edit().remove("result_text").apply()
             updateStatus(it)
         }
+        if (exportPending) {
+            exportPending = false
+            saveApk()
+        } else if (available == null && !busy) {
+            restoreDownload()
+        }
         if (permissionRequested) {
             permissionRequested = false
             if (Build.VERSION.SDK_INT < 26 || activity.packageManager.canRequestPackageInstalls())
-                install()
+                install(permissionInstallSession, permissionLegacyFile)
             else {
                 status = "安装权限未开启，可在这里再次安装"
                 show(anchor)
@@ -131,8 +124,7 @@ class AppUpdater(
         main.removeCallbacks(poll)
         interrupt()
         dialog?.dismiss()
-        prompt?.dismiss()
-        installAfterDownload = false
+        optionsDialog?.dismiss()
     }
 
     fun interrupt() {
@@ -156,6 +148,10 @@ class AppUpdater(
     }
 
     private fun renderActions() {
+        dialog?.getButton(AlertDialog.BUTTON_NEUTRAL)?.apply {
+            visibility = if (ready) View.VISIBLE else View.GONE
+            isEnabled = !busy
+        }
         dialog?.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
             text =
                 when {
@@ -189,6 +185,11 @@ class AppUpdater(
         body.addView(
             CheckBox(activity).apply {
                 text = "自动检查并下载更新"
+                setTextColor(TvStyle.text)
+                buttonTintList = android.content.res.ColorStateList(
+                    arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                    intArrayOf(TvStyle.accent, TvStyle.outline),
+                )
                 isChecked = auto
                 setOnCheckedChangeListener { _, enabled ->
                     preferences.edit().putBoolean("automatic", enabled).apply()
@@ -213,6 +214,7 @@ class AppUpdater(
                 .setTitle("版本与更新 · ${BuildConfig.VERSION_NAME}")
                 .setView(ScrollView(activity).apply { addView(body) })
                 .setNegativeButton("稍后", null)
+                .setNeutralButton("安装方式 / 保存", null)
                 .setPositiveButton("检查更新", null)
                 .create()
         dialog = next
@@ -224,6 +226,7 @@ class AppUpdater(
             if (from?.isAttachedToWindow == true) from.requestFocus()
         }
         next.show()
+        TvVisual.styleAlertDialog(next)
         next.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             when {
                 ready -> install()
@@ -231,58 +234,13 @@ class AppUpdater(
                 else -> check()
             }
         }
+        next.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener { showInstallOptions() }
         next.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
             next.dismiss()
         }
         renderActions()
         next.getButton(AlertDialog.BUTTON_POSITIVE).post {
             if (dialog === next) next.getButton(AlertDialog.BUTTON_POSITIVE).requestFocus()
-        }
-    }
-
-    /** 打开软件后提示新版本：立刻更新，或七天内不再提醒。 */
-    private fun offer(update: AppUpdate) {
-        if (!active || busy || !idle() || dialog != null || prompt != null) return
-        val now = System.currentTimeMillis()
-        val snoozed =
-            preferences.getLong("snooze_code", 0) == update.versionCode &&
-                now < preferences.getLong("snooze_until", 0)
-        if (snoozed || promptedCode == update.versionCode) return
-        promptedCode = update.versionCode
-        val dp = activity.resources.displayMetrics.density
-        val body =
-            TextView(activity).apply {
-                text =
-                    "${update.notes}\n\n" +
-                        "如不能播放或有其他异常，请到「设置 → 检查更新」手动更新。"
-                textSize = 15f
-                setTextColor(TvStyle.muted)
-                setPadding((24 * dp).toInt(), (12 * dp).toInt(), (24 * dp).toInt(), 0)
-            }
-        val next =
-            AlertDialog.Builder(activity)
-                .setTitle("发现新版本 ${update.versionName}")
-                .setView(ScrollView(activity).apply { addView(body) })
-                .setNegativeButton("7天后再提醒", null)
-                .setPositiveButton("立刻更新", null)
-                .create()
-        prompt = next
-        next.setOnDismissListener { if (prompt === next) prompt = null }
-        next.show()
-        next.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            next.dismiss()
-            installAfterDownload = true
-            if (ready) install() else download()
-        }
-        next.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
-            preferences.edit()
-                .putLong("snooze_code", update.versionCode)
-                .putLong("snooze_until", System.currentTimeMillis() + 7 * 24 * 60 * 60 * 1000L)
-                .apply()
-            next.dismiss()
-        }
-        next.getButton(AlertDialog.BUTTON_POSITIVE).post {
-            if (prompt === next) next.getButton(AlertDialog.BUTTON_POSITIVE).requestFocus()
         }
     }
 
@@ -306,7 +264,6 @@ class AppUpdater(
                         if (active && generation == ticket) {
                             busy = false
                             ready = false
-                            installAfterDownload = false
                             retryAfter = System.currentTimeMillis() + 30 * 60 * 1000L
                             updateStatus(
                                 if (e is IOException) e.message ?: "更新失败，请重试" else "更新校验失败，请重试"
@@ -337,12 +294,12 @@ class AppUpdater(
                         "新版需要 Android API ${update.minSdk}，当前电视继续使用本版"
                     else "已是最新版本 ${BuildConfig.VERSION_NAME}"
                 )
+                preferences.edit().remove("downloaded_update").apply()
                 worker.execute { apk.delete() }
             } else {
                 updateStatus(
                     "发现 ${update.versionName} · ${"%.1f".format(update.size/1048576.0)} MB\n${update.notes}"
                 )
-                offer(update)
                 if (auto || dialog != null) download()
             }
         }
@@ -363,11 +320,8 @@ class AppUpdater(
             validateApk(update)
         }) {
             ready = true
+            preferences.edit().putString("downloaded_update", cachedUpdate(update)).apply()
             updateStatus("${update.versionName} 已下载并校验\n${update.notes}\n\n确认后由系统覆盖安装，保留本机记录。")
-            if (installAfterDownload && idle()) {
-                installAfterDownload = false
-                install()
-            }
         }
     }
 
@@ -414,7 +368,7 @@ class AppUpdater(
     /** 依次尝试安装入口；查询结果不能作为是否允许启动的依据。 */
     private fun launchInstaller(uri: Uri): Boolean {
         val fileUri = if (Build.VERSION.SDK_INT < 24) legacyApk?.let(Uri::fromFile) else null
-        val sources = installerIntents(uri, fileUri)
+        val sources = installerIntents(uri, fileUri?.takeIf { it != uri })
         val failures = mutableMapOf<String, Int>()
         sources.forEachIndexed { index, candidate ->
             candidate.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -432,6 +386,20 @@ class AppUpdater(
     }
 
     companion object {
+        internal const val EXPORT_PERMISSION = 947
+
+        internal fun cachedUpdate(update: AppUpdate): String = org.json.JSONObject().apply {
+            put("schema", 1)
+            put("packageName", "com.hongguotv.nativeapp")
+            put("versionCode", update.versionCode)
+            put("versionName", update.versionName)
+            put("minSdk", update.minSdk)
+            put("tag", update.tag)
+            put("notes", update.notes)
+            put("apk", org.json.JSONObject().put("name", update.fileName)
+                .put("size", update.size).put("sha256", update.sha256))
+        }.toString()
+
         /** 常见电视/手机安装器的组件名；隐式匹配失败时按组件直达。 */
         private val INSTALLER_COMPONENTS =
             listOf(
@@ -484,7 +452,76 @@ class AppUpdater(
         }
     }
 
-    private fun install() {
+    private fun restoreDownload() {
+        val cached = preferences.getString("downloaded_update", null) ?: return
+        work({
+            runCatching {
+                val update = AppUpdate.parse(cached, Build.VERSION.SDK_INT)
+                check(update.newerThan(BuildConfig.VERSION_CODE.toLong(), Build.VERSION.SDK_INT))
+                validateApk(update)
+                update
+            }.getOrNull()
+        }) { update ->
+            if (update == null) preferences.edit().remove("downloaded_update").apply()
+            else {
+                available = update
+                ready = true
+                updateStatus("${update.versionName} 已下载并校验，可安装或保存安装包。")
+            }
+        }
+    }
+
+    private fun showInstallOptions() {
+        if (busy || !active || !ready) return
+        val labels = mutableListOf("系统兼容安装", "常规安装", "保存安装包到下载目录")
+        if (Build.VERSION.SDK_INT < 24) labels.add("旧版文件安装")
+        val items = object : android.widget.ArrayAdapter<String>(activity, android.R.layout.simple_list_item_1, labels) {
+            override fun getView(position: Int, convertView: View?, parent: android.view.ViewGroup): View =
+                (super.getView(position, convertView, parent) as TextView).apply { setTextColor(TvStyle.text) }
+        }
+        val next = AlertDialog.Builder(activity).setTitle("安装方式 / 保存安装包")
+            .setAdapter(items) { _, index ->
+                when (index) {
+                    0 -> install(useSession = true)
+                    1 -> install(useSession = false)
+                    2 -> saveApk()
+                    3 -> install(useSession = false, legacyFile = true)
+                }
+            }.setNegativeButton("返回", null).create()
+        optionsDialog = next
+        next.setOnDismissListener { if (optionsDialog === next) optionsDialog = null }
+        next.show()
+        TvVisual.styleAlertDialog(next)
+    }
+
+    internal fun onStoragePermissionResult(requestCode: Int, results: IntArray) {
+        if (requestCode != EXPORT_PERMISSION) return
+        if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+            if (active) saveApk() else exportPending = true
+        } else updateStatus("未获得存储权限，安装包仍保留，可继续安装或再次保存。")
+    }
+
+    private fun saveApk() {
+        val update = available ?: return
+        if (busy || !active || !ready) return
+        if (Build.VERSION.SDK_INT in 23..28 && activity.checkSelfPermission(
+                android.Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            activity.requestPermissions(arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE), EXPORT_PERMISSION)
+            return
+        }
+        updateStatus("正在保存安装包…")
+        work({
+            validateApk(update)
+            runCatching { UpdateApkExport.save(activity, apk, update) }
+        }) { result ->
+            updateStatus(result.fold(
+                { "安装包已保存：$it\n可用系统文件管理器打开并覆盖安装，无需卸载旧版。" },
+                { "无法保存到下载目录，请检查存储权限和剩余空间；安装包仍可在这里安装。" },
+            ))
+        }
+    }
+
+    private fun install(useSession: Boolean = Build.VERSION.SDK_INT < 24, legacyFile: Boolean = false) {
         val update = available ?: return
         if (busy || !active || !ready) return
         work({
@@ -492,70 +529,41 @@ class AppUpdater(
             prepareLegacyApk(update)
         }) {
             try {
-                // Android 8+ 未授权时先尝试打开授权页；但很多电视没有这个页面，
-                // 打不开时不能直接放弃——继续走安装入口，由系统安装器自己提示未知来源。
-                if (
-                    Build.VERSION.SDK_INT >= 26 &&
-                        !activity.packageManager.canRequestPackageInstalls()
-                ) {
-                    val opened =
-                        runCatching {
-                                activity.startActivity(
-                                    Intent(
-                                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                                        Uri.parse("package:${activity.packageName}"),
-                                    )
-                                )
-                                true
-                            }
-                            .getOrDefault(false)
+                if (Build.VERSION.SDK_INT >= 26 && !activity.packageManager.canRequestPackageInstalls()) {
+                    val opened = runCatching {
+                        activity.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:${activity.packageName}")))
+                    }.isSuccess
                     if (opened) {
                         permissionRequested = true
+                        permissionInstallSession = useSession
+                        permissionLegacyFile = legacyFile
                         updateStatus("已打开安装权限设置，允许后返回这里再次点安装新版")
                         return@work
                     }
                 }
-                run {
-                    val uri =
-                        FileProvider.getUriForFile(activity, "${activity.packageName}.updates", apk)
-                    // 为 Android 6/7 增加标准安装 action；厂商 ROM 是否提供对应入口仍需实机验证。
-                    if (!launchInstaller(uri)) {
-                        updateStatus("正在准备系统兼容安装…")
-                        work({ runCatching { UpdateInstallSession.submit(activity, apk) } }) { result ->
-                            if (result.isSuccess) {
-                                updateStatus("已提交系统安装会话，请在系统确认页继续安装")
-                            } else {
-                                android.util.Log.w("HongguoTV", "Update session failed: ${installerError(result.exceptionOrNull()!!)}")
-                                val openedSettings =
-                                    runCatching {
-                                            activity.startActivity(
-                                                Intent(Settings.ACTION_SECURITY_SETTINGS)
-                                            )
-                                            true
-                                        }
-                                        .getOrDefault(false)
-                                if (openedSettings) {
-                                    // 这里只打开设置，不能视为已经授权，也不在返回时自动重试，
-                                    // 否则安装入口始终缺失的 ROM 会反复跳回设置。
-                                    updateStatus(
-                                        "已打开系统安全设置，请查找并允许「未知来源」，返回后再次点安装新版"
-                                    )
-                                } else {
-                                    updateStatus(
-                                        "无法打开系统安装器（$installerFailure）。" +
-                                            (if (legacyApk != null) "安装副本位于 Android/data/${activity.packageName}/files/Download/guoying-tv-update.apk，可尝试用文件管理器打开。"
-                                            else "请从正式发布页下载并用系统文件管理器安装新版。")
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
+                val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.updates", apk)
+                if (useSession) submitSession(uri)
+                else if (legacyFile) {
+                    val file = legacyApk
+                    if (file == null || !launchInstaller(Uri.fromFile(file)))
+                        updateStatus("旧版文件安装不可用，可选择系统兼容安装或保存安装包。")
+                } else if (!launchInstaller(uri)) submitSession(uri)
+                else updateStatus("已打开系统安装器。如未安装成功，可返回「安装方式 / 保存」切换方式或保存 APK。")
             } catch (error: Exception) {
                 permissionRequested = false
                 android.util.Log.w("HongguoTV", "Update installer setup failed: ${installerError(error)}")
-                updateStatus("安装入口准备失败（${installerError(error)}），请通过系统文件管理器安装新版")
+                updateStatus("安装入口准备失败，可选择其他安装方式或保存安装包。")
             }
+        }
+    }
+
+    private fun submitSession(uri: Uri) {
+        updateStatus("正在准备系统兼容安装…")
+        work({ runCatching { UpdateInstallSession.submit(activity, apk) } }) { result ->
+            if (result.isSuccess) updateStatus("已提交系统安装会话，请在系统确认页继续安装。未成功时可返回切换安装方式或保存 APK。")
+            else if (launchInstaller(uri)) updateStatus("已打开常规安装器。未成功时可返回保存安装包。")
+            else updateStatus("无法打开系统安装器（$installerFailure），请保存安装包后用文件管理器安装。")
         }
     }
 }
