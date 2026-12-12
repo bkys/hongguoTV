@@ -12,6 +12,10 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      # 本 fork 的自有改动（应用名、品牌图标、更新仓库地址等）统一在脚本里维护，
+      # 合并上游后即使仓库里还没落盘，校验也按打完补丁后的状态执行。
+      - name: Apply fork patches
+        run: bash scripts/apply_fork_patches.sh
       - name: Check release metadata contract without publishing
         run: python3 -m unittest discover -s kotlin-tv/tools -p 'test_*.py'
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4

@@ -1,10 +1,12 @@
 name: Fork sync upstream and release
 
-# 定时把代码上游 N3urda/hongguoTV 合并进本 fork；上游版本号变化时自动签名构建并发布。
+# 每小时把代码上游 N3urda/hongguoTV 合并进本 fork；只要合并后出现了影响安装包的改动，
+# 就自动签名构建并发布新版本（是否发版与版本号由 scripts/fork_release_plan.py 判定）。
 # 播放源地址另来自 tsukiyo-zero/hongguoTV（由 upstream-watch 监控，不合并其代码），
 # 发布说明会分别标注两个上游，不要把播放源更新记成 N3urda 的版本更新。
-# 版本规则：大版本跟随代码上游，且只在其正式发布后发布；大版本发布后再移植 tsukiyo
-# 播放源时序号 +1（0.16.15.1、0.16.15.2），versionCode 为 上游 versionCode*10000+序号。
+# 版本规则：大版本跟随代码上游（N3urda 的 versionName）；同一大版本内的后续改动追加序号，
+# 0.16.36 → 0.16.36.1 → 0.16.36.2，versionCode = 上游 versionCode*10000+序号。
+# 只有 .github/ 与 docs/ 的改动不会发版，避免调流水线就发一版。
 # 也可在 Actions 页面手动触发；勾选 force_release 可把当前 main 立刻发一版。
 on:
   schedule:
@@ -16,7 +18,7 @@ on:
   workflow_dispatch:
     inputs:
       force_release:
-        description: 即使上游未升版本，也把当前 main 发布一版（<版本>.<序号>）
+        description: 即使上游没有改动，也把当前 main 发布一版（<版本>.<序号>）
         type: boolean
         default: false
 
@@ -58,7 +60,16 @@ jobs:
 
       - name: Plan version
         id: plan
-        run: python3 scripts/fork_release.py plan --force "${{ inputs.force_release || 'false' }}"
+        env:
+          FORCE_RELEASE: ${{ inputs.force_release || 'false' }}
+        run: python3 scripts/fork_release_plan.py
+
+      - name: Summarize plan
+        run: |
+          echo "### 本次同步结果" >> "$GITHUB_STEP_SUMMARY"
+          echo "- 是否发布：${{ steps.plan.outputs.release }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- 版本：${{ steps.plan.outputs.version }}（versionCode ${{ steps.plan.outputs.code }}）" >> "$GITHUB_STEP_SUMMARY"
+          echo "- 标签：${{ steps.plan.outputs.tag }}" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/setup-java@v4
         if: steps.plan.outputs.release == 'true'
