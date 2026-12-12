@@ -24,7 +24,7 @@ class TvSocial(
 ) {
     private companion object {
         const val DEFAULT_FONT_DP = 24
-        const val MIN_FONT_DP = 12
+        const val MIN_FONT_DP = 8
         const val MAX_FONT_DP = 40
         const val DEFAULT_TRAVEL_MS = 7000
         const val DEFAULT_OPACITY = 85
@@ -174,7 +174,7 @@ class TvSocial(
     private fun button(text: String, action: () -> Unit) =
         label(text).apply {
             isFocusable = true
-            isFocusableInTouchMode = true
+            isFocusableInTouchMode = false
             minHeight = dp(48)
             background = TvStyle.card(activity, false)
             setOnFocusChangeListener { _, focus -> background = TvStyle.card(activity, focus) }
@@ -367,7 +367,7 @@ class TvSocial(
                 LinearLayout(activity).apply {
                     orientation = LinearLayout.VERTICAL
                     isFocusable = true
-                    isFocusableInTouchMode = true
+                    isFocusableInTouchMode = false
                     setPadding(dp(12), dp(10), dp(12), dp(12))
                     background = TvStyle.card(activity, false)
                     contentDescription = "$author，$content"
